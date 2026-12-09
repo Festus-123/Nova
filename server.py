@@ -50,6 +50,7 @@ from document_sorter import (
     UploadInput,
 )
 from document_sorter.config import SorterSettings
+from qa_suite import qa_router
 
 
 logging.basicConfig(
@@ -248,6 +249,7 @@ def readiness():
         "pdf_rendering": pdf_rendering,
         "ocr": ocr_available(),
         "artist_engine": True,
+        "qa_suite": True,
     }
     return {
         "status": "ready" if checks["llm_configured"] else "degraded",
@@ -711,4 +713,7 @@ def create_pattern_endpoint(request: PatternCreateRequest):
     """Saves a new parameterized pattern or updates existing pattern with incremented version."""
     engine = get_artist_engine()
     return engine.save_pattern(request)
+
+
+app.include_router(qa_router)
 

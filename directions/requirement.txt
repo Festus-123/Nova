@@ -19,3 +19,5 @@ python-multipart
 shapely
 opencv-python-headless
 numpy
+websockets
+httpx
