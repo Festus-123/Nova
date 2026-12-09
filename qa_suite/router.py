@@ -93,6 +93,11 @@ async def ingest_qa_document(request: Request):
             req = DocUrlRequest.model_validate(body)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid JSON document request: {exc}") from exc
+        if "docs.google.com/spreadsheets/" in req.url:
+            raise HTTPException(
+                status_code=422,
+                detail="Google Spreadsheet URLs cannot be ingested with /doc. Use /sheet sync and /run instead.",
+            )
         title = req.title or ""
         source = req.url
         app_origin = req.appOrigin or extract_origin(req.url)
@@ -105,7 +110,14 @@ async def ingest_qa_document(request: Request):
     if not raw_text.strip():
         raise HTTPException(status_code=422, detail="Document contained no readable text.")
 
-    extracted = await orchestrator.agents.ingest_document(title=title, text=raw_text)
+    try:
+        extracted = await orchestrator.agents.ingest_document(title=title, text=raw_text)
+    except Exception as exc:
+        logger.exception("Document ingestion LLM call failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Document ingestion LLM failed ({type(exc).__name__}): {exc}",
+        ) from exc
     doc_id = f"doc-{uuid.uuid4().hex[:8]}"
     saved = orchestrator.db.save_document(
         doc_id=doc_id,
@@ -176,8 +188,24 @@ async def qa_worker_websocket(websocket: WebSocket):
     try:
         while True:
             raw = await websocket.receive_json()
-            if isinstance(raw, dict):
+            if not isinstance(raw, dict):
+                continue
+            try:
                 await orchestrator.handle_raw_message(session, raw)
+            except Exception as msg_exc:
+                logger.exception(
+                    "Error handling QA WS message type=%s for worker_id=%s",
+                    raw.get("type"),
+                    worker_id,
+                )
+                await send_json(
+                    {
+                        "type": "LOG_STREAM",
+                        "runId": session.active_run.run_id if session.active_run else None,
+                        "level": "ERROR",
+                        "message": f"Nebula error ({type(msg_exc).__name__}): {msg_exc}",
+                    }
+                )
     except WebSocketDisconnect:
         logger.info("QA worker disconnected: worker_id=%s", worker_id)
     except Exception as exc:

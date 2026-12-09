@@ -388,3 +388,39 @@ def test_qa_docs_auth_and_websocket_exploratory_flow(client, monkeypatch, tmp_pa
     )
     assert mem_resp.status_code == 200
     assert len(mem_resp.json()["memories"]) >= 1
+
+
+def test_qa_docs_rejects_spreadsheet_url_and_ws_survives_errors(client, monkeypatch, tmp_path: Path):
+    import qa_suite.router as qa_router_mod
+    from tests.conftest import API_KEY
+
+    class BrokenSheetsClient(ScriptedSheetsClient):
+        async def fetch_test_cases(self, *, all_rows: bool = False, module=None, sheet=None):
+            raise SheetsClientError("Sheets doGet error: Unauthorized")
+
+    orchestrator = QAOrchestrator(
+        db=QADatabase(db_path=tmp_path / "nebula_qa.db"),
+        agents=ScriptedQAAgents(steps_before_done=1),
+        sheets=BrokenSheetsClient(),
+        settings=QASettings(db_path=tmp_path / "nebula_qa.db"),
+    )
+    monkeypatch.setattr(qa_router_mod, "_orchestrator", orchestrator)
+
+    bad_doc = client.post(
+        "/qa/docs",
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        json={"url": "https://docs.google.com/spreadsheets/d/abc123/edit"},
+    )
+    assert bad_doc.status_code == 422
+    assert "/sheet sync" in bad_doc.json()["detail"]
+
+    with client.websocket_connect(f"/qa-worker?workerId=err-worker&token={API_KEY}") as ws:
+        ws.send_json({"type": "USER_COMMAND", "command": "/run", "payload": {"target": "all"}})
+        err_log = ws.receive_json()
+        assert err_log["type"] == "LOG_STREAM"
+        assert err_log["level"] == "ERROR"
+        assert "Unauthorized" in err_log["message"]
+
+        # Connection must remain alive after the error
+        ws.send_json({"type": "PING", "ts": 99})
+        assert ws.receive_json() == {"type": "PONG", "ts": 99}
