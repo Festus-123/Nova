@@ -7,10 +7,26 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_QA_MODELS = ["claude-sonnet-5-5", "gpt-5.5"]
 
 
 def _resolve_data_dir() -> Path:
     return Path(os.environ.get("NEBULA_DATA_DIR") or BASE_DIR)
+
+
+def _resolve_candidate_models() -> list[str]:
+    raw = ",".join(
+        part
+        for part in (
+            os.environ.get("NEBULA_QA_MODEL", ""),
+            os.environ.get("NEBULA_ARTIST_MODEL", ""),
+            os.environ.get("NEBULA_SORTER_MODEL", ""),
+            os.environ.get("NEBULA_MODEL", ""),
+        )
+        if part.strip()
+    )
+    configured = [m.strip() for m in raw.split(",") if m.strip()]
+    return list(dict.fromkeys(configured + DEFAULT_QA_MODELS))
 
 
 class QASettings(BaseModel):
@@ -20,14 +36,8 @@ class QASettings(BaseModel):
             os.environ.get("NEBULA_QA_DB") or (_resolve_data_dir() / "nebula_qa.db")
         )
     )
-    model_name: str = Field(
-        default_factory=lambda: (
-            os.environ.get("NEBULA_QA_MODEL")
-            or os.environ.get("NEBULA_SORTER_MODEL")
-            or os.environ.get("NEBULA_MODEL")
-            or "gpt-5.4-nano"
-        )
-    )
+    model_name: str = Field(default_factory=lambda: _resolve_candidate_models()[0])
+    candidate_models: list[str] = Field(default_factory=_resolve_candidate_models)
     llm_base_url: str = Field(
         default_factory=lambda: os.environ.get("NEBULA_LLM_BASE_URL", "https://www.routeapi.ai/v1")
     )

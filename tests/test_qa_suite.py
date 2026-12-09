@@ -424,3 +424,41 @@ def test_qa_docs_rejects_spreadsheet_url_and_ws_survives_errors(client, monkeypa
         # Connection must remain alive after the error
         ws.send_json({"type": "PING", "ts": 99})
         assert ws.receive_json() == {"type": "PONG", "ts": 99}
+
+
+def test_qa_agents_fall_back_when_first_model_has_no_upstream(monkeypatch):
+    from qa_suite.agents import QAAgentSuite
+
+    QAAgentSuite._working_model = None
+    tried: List[str] = []
+
+    class FakeStructured:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        async def ainvoke(self, messages):
+            if self.model_name == "bad-model":
+                raise RuntimeError("Error code: 503 - No valid upstream service")
+            return DocIngestionOutput(
+                summary="Fallback model succeeded",
+                rules=["Rule A"],
+                edge_cases=[],
+                exploratory_goals=[],
+            )
+
+    class FakeLLM:
+        def __init__(self, model_name: str):
+            self.model_name = model_name
+
+        def with_structured_output(self, schema):
+            return FakeStructured(self.model_name)
+
+    settings = QASettings(model_name="bad-model", candidate_models=["bad-model", "claude-sonnet-5-5"])
+    suite = QAAgentSuite(settings=settings)
+    monkeypatch.setattr(suite, "_build_llm", lambda name: tried.append(name) or FakeLLM(name))
+
+    out = asyncio.run(suite.ingest_document("Spec", "Some spec text"))
+    assert tried == ["bad-model", "claude-sonnet-5-5"]
+    assert out.summary == "Fallback model succeeded"
+    assert QAAgentSuite._working_model == "claude-sonnet-5-5"
+    QAAgentSuite._working_model = None

@@ -83,7 +83,7 @@ class QAOrchestrator:
     ):
         self.settings = settings or QA_SETTINGS
         self.db = db or QADatabase(self.settings.db_path)
-        self.agents = agents or QAAgentSuite()
+        self.agents = agents or QAAgentSuite(settings=self.settings)
         self.sheets = sheets or NebulaSheetsClient(
             webapp_url=self.settings.sheet_webapp_url,
             token=self.settings.sheet_token,

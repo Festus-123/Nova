@@ -147,21 +147,72 @@ def run_preflight_checks(
 
 
 class QAAgentSuite:
-    """Wraps the 4 structured QA agents with lazy ChatOpenAI initialization."""
+    """Wraps the 4 structured QA agents with lazy ChatOpenAI initialization & model fallback."""
 
-    def __init__(self, llm: Optional[Any] = None):
+    _working_model: Optional[str] = None
+
+    def __init__(self, llm: Optional[Any] = None, settings: Optional[Any] = None):
         self._llm = llm
+        self._settings = settings
 
-    def _get_llm(self) -> Any:
-        if self._llm is None:
-            from langchain_openai import ChatOpenAI
+    def _build_llm(self, model_name: str) -> Any:
+        from langchain_openai import ChatOpenAI
 
-            self._llm = ChatOpenAI(
-                model=QA_SETTINGS.model_name,
-                base_url=QA_SETTINGS.llm_base_url,
-                temperature=0.1,
+        cfg = self._settings or QA_SETTINGS
+        return ChatOpenAI(
+            model=model_name,
+            base_url=cfg.llm_base_url,
+            temperature=0.1,
+            max_retries=0,
+        )
+
+    @staticmethod
+    def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
+        cleaned = raw_text.strip()
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+        return json.loads(cleaned)
+
+    async def _invoke_model_structured(
+        self,
+        llm: Any,
+        schema: type[BaseModel],
+        system_prompt: str,
+        user_content: Any,
+    ) -> Any:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        try:
+            structured = llm.with_structured_output(schema)
+            res = await structured.ainvoke(messages)
+            if res is not None:
+                return res
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "no valid upstream" in msg or "model_not_found" in msg or "401" in msg or "403" in msg:
+                raise
+            # Fall back to plain JSON instruction if strict tool/json_schema mode is unsupported.
+
+        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        json_messages = [
+            {
+                "role": "system",
+                "content": f"{system_prompt}\nReturn ONLY valid JSON matching this schema:\n{schema_json}",
+            },
+            {"role": "user", "content": user_content},
+        ]
+        reply = await llm.ainvoke(json_messages)
+        content = getattr(reply, "content", reply)
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part) for part in content
             )
-        return self._llm
+        parsed = self._extract_json_payload(str(content))
+        return schema.model_validate(parsed)
 
     async def _invoke_structured(
         self,
@@ -169,13 +220,32 @@ class QAAgentSuite:
         system_prompt: str,
         user_content: Any,
     ) -> Any:
-        llm = self._get_llm()
-        structured = llm.with_structured_output(schema)
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ]
-        return await structured.ainvoke(messages)
+        if self._llm is not None:
+            return await self._invoke_model_structured(self._llm, schema, system_prompt, user_content)
+
+        cfg = self._settings or QA_SETTINGS
+        candidates = list(cfg.candidate_models or [cfg.model_name])
+        if QAAgentSuite._working_model and QAAgentSuite._working_model in candidates:
+            ordered = [QAAgentSuite._working_model] + [
+                m for m in candidates if m != QAAgentSuite._working_model
+            ]
+        else:
+            ordered = candidates
+
+        errors: List[str] = []
+        for model_name in ordered:
+            llm = self._build_llm(model_name)
+            try:
+                result = await self._invoke_model_structured(llm, schema, system_prompt, user_content)
+                QAAgentSuite._working_model = model_name
+                return result
+            except Exception as exc:
+                errors.append(f"{model_name}: {type(exc).__name__}: {str(exc)[:140]}")
+                if QAAgentSuite._working_model == model_name:
+                    QAAgentSuite._working_model = None
+                continue
+
+        raise RuntimeError("No QA model succeeded. " + " | ".join(errors[:3]))
 
     async def ingest_document(self, title: str, text: str) -> DocIngestionOutput:
         prompt = (
