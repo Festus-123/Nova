@@ -315,6 +315,19 @@ class QAOrchestrator:
         )
         return cases
 
+    @staticmethod
+    def _build_sheet_case_goal(case: SheetTestCase) -> str:
+        parts = [f"[{case.id}] {case.featureModule}: {case.testDescription}"]
+        if case.preCondition:
+            parts.append(f"Pre-Condition: {case.preCondition}")
+        if case.stepsToReproduce:
+            parts.append(f"Steps to Reproduce:\n{case.stepsToReproduce}")
+        if case.testData:
+            parts.append(f"Test Data: {case.testData}")
+        if case.expectedResult:
+            parts.append(f"Expected Result: {case.expectedResult}")
+        return "\n".join(parts)
+
     async def _start_sheet_run(
         self, session: WorkerSession, target: str, sheet: Optional[str] = None
     ) -> None:
@@ -344,16 +357,12 @@ class QAOrchestrator:
 
         first = queue[0]
         remaining = queue[1:]
-        goal = (
-            f"[{first.id}] {first.featureModule}: {first.testDescription}\n"
-            f"Steps: {first.stepsToReproduce}\nExpected: {first.expectedResult}"
-        )
         await self._start_run(
             session=session,
             mode="DETERMINISTIC",
-            goal=goal,
+            goal=self._build_sheet_case_goal(first),
             tab_index=0,
-            snapshot=session.snapshots.get(0),
+            snapshot=None,
             test_case=first,
             queued_cases=remaining,
             sheet_tab=first.sheetTab or target_tab,
@@ -521,6 +530,18 @@ class QAOrchestrator:
         run.pending_step_id = None
 
         if not verification.passed and run.retry_count >= self.settings.max_retries:
+            if run.mode == "DETERMINISTIC" and run.queued_cases:
+                await self._complete_run(
+                    session,
+                    run,
+                    verdict="FAIL",
+                    summary=(
+                        f"Step {step_id} ({run.pending_action} {run.pending_target or ''}) failed after "
+                        f"{self.settings.max_retries} retries: {verification.failure_reason}"
+                    ),
+                )
+                return
+
             run.paused = True
             self.db.update_run(run.run_id, status="INTERVENTION_REQUIRED")
             await self._emit(
@@ -597,14 +618,22 @@ class QAOrchestrator:
                     f"Pre-flight blocked action: {preflight.reason}",
                     run_id=run.run_id,
                 )
-                run.paused = True
-                await self._emit(
-                    session,
-                    RequestInterventionMessage(
-                        runId=run.run_id,
-                        reason=preflight.reason,
-                    ),
-                )
+                if run.mode == "DETERMINISTIC" and run.queued_cases:
+                    await self._complete_run(
+                        session,
+                        run,
+                        verdict="FAIL",
+                        summary=f"Pre-flight blocked action: {preflight.reason}",
+                    )
+                else:
+                    run.paused = True
+                    await self._emit(
+                        session,
+                        RequestInterventionMessage(
+                            runId=run.run_id,
+                            reason=preflight.reason,
+                        ),
+                    )
             return
 
         run.step_counter += 1
@@ -730,16 +759,12 @@ class QAOrchestrator:
 
         if queued and verdict != "ABORTED":
             next_case = queued[0]
-            goal = (
-                f"[{next_case.id}] {next_case.featureModule}: {next_case.testDescription}\n"
-                f"Steps: {next_case.stepsToReproduce}\nExpected: {next_case.expectedResult}"
-            )
             await self._start_run(
                 session=session,
                 mode="DETERMINISTIC",
-                goal=goal,
+                goal=self._build_sheet_case_goal(next_case),
                 tab_index=0,
-                snapshot=session.snapshots.get(0),
+                snapshot=None,
                 test_case=next_case,
                 queued_cases=queued[1:],
                 sheet_tab=next_case.sheetTab or run.sheet_tab,

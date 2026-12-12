@@ -270,11 +270,14 @@ class QAAgentSuite:
     ) -> PlannedActionOutput:
         prompt = (
             "You are Nebula's Exploratory & Execution Planner Agent.\n"
-            "Propose the SINGLE next browser action using element refs (e.g., 'e1') or robust selectors.\n"
+            "Propose the SINGLE next browser action using exact element refs (e.g., 'e1') from activeTab.elements or CSS selectors.\n"
             "Available actions: click, fill, goto, new_tab, switch_tab, assert, press, wait.\n"
-            "When the goal or test case is fully verified, set completed=true and goal_achieved=true (or false on defect) "
-            "with a clear summary.\n"
-            "If you encounter 2FA, CAPTCHA, payment, or high uncertainty, set requires_human=true and intervention_reason."
+            "RULES:\n"
+            "1. In DETERMINISTIC mode, follow testCase.preCondition, testCase.stepsToReproduce, and testCase.testData strictly step by step.\n"
+            "2. If the browser is not yet on the page required by preCondition, navigate there first (e.g. via goto or click) before testing.\n"
+            "3. Do NOT set completed=true until all steps in stepsToReproduce are executed (or a clear blocking defect stops execution) AND you have verified testCase.expectedResult against the observed activeTab DOM and screenshot.\n"
+            "4. When completed=true, write `summary` as a concise, factual Actual Result comparing what you ACTUALLY observed on screen (URL, visible UI text/error/state) against Expected Result. Never fabricate unseen behavior.\n"
+            "5. Only set requires_human=true if you genuinely hit 2FA, CAPTCHA, payment, destructive actions, or insurmountable ambiguity."
         )
 
         context_payload = {
@@ -344,12 +347,12 @@ class QAAgentSuite:
             )
 
         prompt = (
-            "You are Nebula's Post-Step Oversight & Verification Agent. "
-            "Confirm whether the executed action produced the expected UI/DOM state change. "
+            "You are Nebula's Post-Step Oversight & Verification Agent.\n"
+            "Evaluate ONLY whether the SINGLE action just executed produced its expected immediate change (`expectedChange`).\n"
+            "Do NOT mark an intermediate step (such as filling a field or clicking a link) as failed just because the entire end-to-end test goal is not finished yet.\n"
             "Optionally capture a concise reusable learned_note about UI behavior/selectors."
         )
         payload = {
-            "goal": goal,
             "action": step_action,
             "target": step_target,
             "expectedChange": expected_change,
@@ -358,7 +361,18 @@ class QAAgentSuite:
             "title": snapshot.title if snapshot else "",
             "a11yTree": snapshot.a11yTree[:10000] if snapshot else "",
         }
-        return await self._invoke_structured(VerificationOutput, prompt, json.dumps(payload))
+        text_block = json.dumps(payload, ensure_ascii=False)
+        if snapshot and snapshot.screenshotB64:
+            user_content: Any = [
+                {"type": "text", "text": text_block},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{snapshot.screenshotB64}"},
+                },
+            ]
+        else:
+            user_content = text_block
+        return await self._invoke_structured(VerificationOutput, prompt, user_content)
 
     async def compile_test_case(
         self,

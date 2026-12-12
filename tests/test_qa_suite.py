@@ -462,3 +462,123 @@ def test_qa_agents_fall_back_when_first_model_has_no_upstream(monkeypatch):
     assert out.summary == "Fallback model succeeded"
     assert QAAgentSuite._working_model == "claude-sonnet-5-5"
     QAAgentSuite._working_model = None
+
+
+def test_run_all_executes_multiple_sheet_cases_sequentially(client, monkeypatch, tmp_path: Path):
+    import qa_suite.router as qa_router_mod
+    from tests.conftest import API_KEY
+
+    class MultiCaseSheetsClient(ScriptedSheetsClient):
+        async def fetch_test_cases(self, *, all_rows: bool = False, module=None, sheet=None):
+            return [
+                SheetTestCase(
+                    rowNumber=2,
+                    sheetTab="Test_Suite",
+                    id="TC_001",
+                    featureModule="Auth",
+                    testDescription="Login pass",
+                    stepsToReproduce="1. Click login",
+                    expectedResult="Dashboard loads",
+                    status="Not Tested",
+                ),
+                SheetTestCase(
+                    rowNumber=3,
+                    sheetTab="Test_Suite",
+                    id="TC_002",
+                    featureModule="Settings",
+                    testDescription="Open profile",
+                    stepsToReproduce="1. Click profile",
+                    expectedResult="Profile loads",
+                    status="Not Tested",
+                ),
+            ]
+
+    class TwoCaseAgents(ScriptedQAAgents):
+        async def plan_next_action(self, **kwargs) -> PlannedActionOutput:
+            tc = kwargs.get("test_case")
+            history = kwargs.get("history_steps") or []
+            if not history:
+                return PlannedActionOutput(
+                    completed=False,
+                    action="click",
+                    tab_index=0,
+                    target="e1",
+                    rationale=f"Execute {tc.id}",
+                    expected_change="Page advances",
+                )
+            return PlannedActionOutput(
+                completed=True,
+                goal_achieved=(tc.id == "TC_001"),
+                summary=f"Observed result for {tc.id}",
+            )
+
+    sheets = MultiCaseSheetsClient()
+    orchestrator = QAOrchestrator(
+        db=QADatabase(db_path=tmp_path / "nebula_qa.db"),
+        agents=TwoCaseAgents(),
+        sheets=sheets,
+        settings=QASettings(db_path=tmp_path / "nebula_qa.db"),
+    )
+    monkeypatch.setattr(qa_router_mod, "_orchestrator", orchestrator)
+
+    with client.websocket_connect(f"/qa-worker?workerId=batch-worker&token={API_KEY}") as ws:
+        ws.send_json({"type": "USER_COMMAND", "command": "/run", "payload": {"target": "all"}})
+
+        sync_log = ws.receive_json()
+        assert "Synced 2 case(s)" in sync_log["message"]
+
+        for expected_id, expected_verdict in [("TC_001", "PASS"), ("TC_002", "FAIL")]:
+            started = ws.receive_json()
+            assert started["type"] == "RUN_STARTED"
+            assert started["testId"] == expected_id
+            run_id = started["runId"]
+
+            # Worker sends initial DOM_SNAPSHOT on RUN_STARTED
+            ws.send_json(
+                {
+                    "type": "DOM_SNAPSHOT",
+                    "runId": run_id,
+                    "tabIndex": 0,
+                    "url": "https://app.test/",
+                    "title": "App",
+                    "a11yTree": '- button "Go" [ref=e1]',
+                    "elements": [
+                        {"ref": "e1", "role": "button", "name": "Go", "selector": "#go", "tag": "button"}
+                    ],
+                }
+            )
+            exec_msg = ws.receive_json()
+            assert exec_msg["type"] == "EXECUTE_ACTION"
+
+            ws.send_json(
+                {
+                    "type": "STEP_RESULT",
+                    "runId": run_id,
+                    "stepId": exec_msg["stepId"],
+                    "tabIndex": 0,
+                    "status": "SUCCESS",
+                    "detail": "Clicked e1",
+                    "url": "https://app.test/next",
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "DOM_SNAPSHOT",
+                    "runId": run_id,
+                    "stepId": exec_msg["stepId"],
+                    "tabIndex": 0,
+                    "url": "https://app.test/next",
+                    "title": "Next",
+                    "a11yTree": '- heading "Next"',
+                    "elements": [],
+                }
+            )
+            verif = ws.receive_json()
+            assert verif["type"] == "VERIFICATION_STATUS"
+
+            complete = ws.receive_json()
+            assert complete["type"] == "RUN_COMPLETE"
+            assert complete["verdict"] == expected_verdict
+
+    assert [u["test_id"] for u in sheets.updated_results] == ["TC_001", "TC_002"]
+    assert [u["status"] for u in sheets.updated_results] == ["Pass", "Fail"]
